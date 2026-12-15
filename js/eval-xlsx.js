@@ -3,7 +3,7 @@
  * 满足需求书第 10 章：
  * - 项目执行列表导出（12 列、同项目序号与名称合并、真实日期 yyyy/m/d、金额 #,##0.00、冻结首行、预设列宽、未排期写 "/"）
  * - 项目执行列表导入（前 15 行找含「项目名称」表头、合并单元格沿用、日期/等级/状态/结算归一、签名去重、保留原表费用开关）
- * - 项目差旅导出（10 列、同项目序号与名称合并、真实日期、两位小数）
+ * - 项目差旅导出（10 列、同项目序号/名称/评估阶段/等级/评估计划合并、真实日期、两位小数）
  * - 项目差旅导入（前 15 行找表头、必填列校验、自定义类别保留、报销状态归一、关联项目带出等级与计划、6 字段去重）
  */
 (function (root) {
@@ -458,11 +458,23 @@
   // =========================================================================
   // 3. 项目差旅导出（§10.3）
   // =========================================================================
+  function pushRunMerges(merges, startRow, entries, colLetter, keyFn) {
+    var runStart = 0;
+    for (var idx = 1; idx <= entries.length; idx++) {
+      if (idx === entries.length || keyFn(entries[idx]) !== keyFn(entries[runStart])) {
+        if (idx - runStart > 1) {
+          merges.push(colLetter + (startRow + runStart) + ':' + colLetter + (startRow + idx - 1));
+        }
+        runStart = idx;
+      }
+    }
+  }
+
   function buildTravelsXlsxBytes(travels, projects) {
     var Core = getCore();
-    // 按项目归组以便合并序号与项目名称列，同时尽量保留当前筛选顺序
+    // 按项目归组，组内将相同（评估阶段、等级、评估计划）的记录连续排列以便合并单元格，同时保留筛选顺序
     var groupOrder = [];
-    var groupMap = {};
+    var groupMap = Object.create(null);
     for (var i = 0; i < travels.length; i++) {
       var t = travels[i];
       var key = String(t.name || '').trim();
@@ -482,17 +494,46 @@
       var seq = g + 1;
       var startRow = curRow;
 
-      for (var k = 0; k < list.length; k++) {
-        var tr = list[k];
-        var link = Core.resolveTravelDisplayLink(tr, projects);
+      var subOrder = [];
+      var subMap = Object.create(null);
+      for (var s = 0; s < list.length; s++) {
+        var item = list[s];
+        var itemLink = Core.resolveTravelDisplayLink(item, projects);
+        var stageVal = item.stage || '';
+        var levelVal = itemLink.level || '';
+        var planVal = itemLink.planText || '';
+        var subKey = [stageVal, levelVal, planVal].join('||');
+        if (!subMap[subKey]) {
+          subMap[subKey] = [];
+          subOrder.push(subKey);
+        }
+        subMap[subKey].push({
+          tr: item,
+          stage: stageVal,
+          level: levelVal,
+          planText: planVal
+        });
+      }
+
+      var entries = [];
+      for (var so = 0; so < subOrder.length; so++) {
+        var bucket = subMap[subOrder[so]];
+        for (var bi = 0; bi < bucket.length; bi++) {
+          entries.push(bucket[bi]);
+        }
+      }
+
+      for (var k = 0; k < entries.length; k++) {
+        var entry = entries[k];
+        var tr = entry.tr;
         var dSerial = dateStrToExcelSerial(tr.date);
         rows.push([
           { t: 'num', v: seq, s: 3 },
           dSerial !== null ? { t: 'date', v: dSerial, s: 6 } : { t: 'str', v: tr.date || '', s: 3 },
           { t: 'str', v: tr.name, s: 3 },
-          { t: 'str', v: tr.stage, s: 3 },
-          { t: 'str', v: link.level || '', s: 3 },
-          { t: 'str', v: link.planText || '', s: 3 },
+          { t: 'str', v: entry.stage, s: 3 },
+          { t: 'str', v: entry.level, s: 3 },
+          { t: 'str', v: entry.planText, s: 3 },
           { t: 'str', v: Core.getTravelDisplayCat(tr), s: 3 },
           { t: 'num', v: Core.round2(tr.amount), s: 5 },
           { t: 'str', v: tr.detail || '', s: 2 },
@@ -501,10 +542,19 @@
         curRow++;
       }
 
-      if (list.length > 1) {
+      if (entries.length > 1) {
         var endRow = curRow - 1;
         merges.push('A' + startRow + ':A' + endRow);
         merges.push('C' + startRow + ':C' + endRow);
+        pushRunMerges(merges, startRow, entries, 'D', function (e) {
+          return e.stage + '||' + e.planText;
+        });
+        pushRunMerges(merges, startRow, entries, 'E', function (e) {
+          return e.level;
+        });
+        pushRunMerges(merges, startRow, entries, 'F', function (e) {
+          return e.stage + '||' + e.planText;
+        });
       }
     }
 
@@ -897,6 +947,9 @@
     var notes = [];
     var noteSeen = {};
     var lastName = '';
+    var lastStage = '';
+    var lastLevel = '';
+    var lastPlan = '';
 
     var addNote = function (m) {
       if (!noteSeen[m]) {
@@ -926,7 +979,25 @@
       if (!rawName && !rawAmt && !rawDate) continue;
 
       var name = rawName || lastName;
-      if (rawName) lastName = rawName;
+      var effRawStage = rawStage;
+      var effRawLevel = rawLevel;
+      var effRawPlan = rawPlan;
+      if (rawName) {
+        lastName = rawName;
+        lastStage = rawStage;
+        lastLevel = rawLevel;
+        lastPlan = rawPlan;
+      } else {
+        if (rawStage) {
+          lastStage = rawStage;
+          lastPlan = rawPlan;
+          if (rawLevel) lastLevel = rawLevel;
+        } else {
+          effRawStage = lastStage;
+          effRawPlan = rawPlan || lastPlan;
+        }
+        if (!effRawLevel) effRawLevel = lastLevel;
+      }
 
       var date = parseExcelDateCell(rawDate, date1904);
       var amt = parseMoneyCell(rawAmt);
@@ -935,8 +1006,8 @@
         continue;
       }
 
-      var stage = rawStage
-        ? normalizeStageCell(rawStage)
+      var stage = effRawStage
+        ? normalizeStageCell(effRawStage)
         : Core.findNearestStageForProject(name, date, projects);
 
       var cat = rawCat || '打车';
@@ -953,10 +1024,10 @@
 
       // 等级与评估计划优先按项目执行列表关联带出（§10.3）
       var linked = Core.findLinkedProjectRecord(name, stage, date, projects);
-      var level = linked ? linked.level : rawLevel;
+      var level = linked ? linked.level : effRawLevel;
       var planStart = linked ? linked.start : '';
       var planEnd = linked ? linked.end : '';
-      var planText = linked ? Core.formatPlanText(linked.start, linked.end) : rawPlan;
+      var planText = linked ? Core.formatPlanText(linked.start, linked.end) : effRawPlan;
 
       if (!rawDetail) missingDetailCount++;
 
