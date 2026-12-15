@@ -189,6 +189,179 @@ test('EvalXlsx roundtrip: export projects & travels with merged cells and re-imp
   assert.equal(trvRes.toImport[0].catCustom, '机场停车费');
   assert.equal(trvRes.toImport[0].amount, 326.5);
 
+  // Verify travel Excel merged cells for stage, level, and assessment plan across single-stage, dual-stage, and single-row projects
+  const mergeTestProjects = [
+    ...sampleProjects,
+    {
+      id: 'p3',
+      name: '江南精密',
+      level: '二级',
+      role: '组员',
+      stage: '正式评估',
+      start: '2026-12-18',
+      end: '2026-12-19',
+      status: '进行中',
+      settle: '未结',
+      note: '',
+      feeManual: null
+    }
+  ];
+  const mergeTestTravels = [
+    // Single-stage project with 3 travel rows (rows 2..4): A, C, D, E, F should all merge 2:4
+    {
+      id: 'mt1',
+      date: '2026-12-19',
+      name: '江南精密',
+      stage: '正式评估',
+      level: '二级',
+      cat: '住宿',
+      catCustom: '',
+      amount: 420,
+      detail: '酒店一晚',
+      reimb: '未报'
+    },
+    {
+      id: 'mt2',
+      date: '2026-12-18',
+      name: '江南精密',
+      stage: '正式评估',
+      level: '二级',
+      cat: '高铁',
+      catCustom: '',
+      amount: 210,
+      detail: '往返车票',
+      reimb: '未报'
+    },
+    {
+      id: 'mt3',
+      date: '2026-12-18',
+      name: '江南精密',
+      stage: '正式评估',
+      level: '二级',
+      cat: '打车',
+      catCustom: '',
+      amount: 65,
+      detail: '车站至厂区',
+      reimb: '未报'
+    },
+    // Dual-stage project with interleaved dates (rows 5..8): A & C & E merge 5:8; D & F merge per stage (5:6 and 7:8)
+    {
+      id: 'mt4',
+      date: '2026-12-15',
+      name: '示例制造厂',
+      stage: '正式评估',
+      level: '三级',
+      cat: '住宿',
+      catCustom: '',
+      amount: 600,
+      detail: '正式评估住宿',
+      reimb: '未报'
+    },
+    {
+      id: 'mt5',
+      date: '2026-12-02',
+      name: '示例制造厂',
+      stage: '预评估',
+      level: '三级',
+      cat: '打车',
+      catCustom: '',
+      amount: 55,
+      detail: '预审返程',
+      reimb: '已结'
+    },
+    {
+      id: 'mt6',
+      date: '2026-12-13',
+      name: '示例制造厂',
+      stage: '正式评估',
+      level: '三级',
+      cat: '高铁',
+      catCustom: '',
+      amount: 300,
+      detail: '正式评估去程',
+      reimb: '未报'
+    },
+    {
+      id: 'mt7',
+      date: '2026-12-01',
+      name: '示例制造厂',
+      stage: '预评估',
+      level: '三级',
+      cat: '高铁',
+      catCustom: '',
+      amount: 300,
+      detail: '预审去程',
+      reimb: '已结'
+    },
+    // Single-row project (row 9): must not emit 1-row merge ranges
+    {
+      id: 'mt8',
+      date: '2026-12-10',
+      name: '单笔独立项目',
+      stage: '正式评估',
+      level: '一级',
+      planText: '2026/12/10 ~ 2026/12/11',
+      cat: '打车',
+      catCustom: '',
+      amount: 40,
+      detail: '市内交通',
+      reimb: '已报'
+    }
+  ];
+  const mergedTrvBytes = EvalXlsx.buildTravelsXlsxBytes(mergeTestTravels, mergeTestProjects);
+  const sheetXmlText = Buffer.from(mergedTrvBytes).toString('utf8');
+  const mergeRefs = Array.from(sheetXmlText.matchAll(/<mergeCell ref="([^"]+)"\/>/g), (m) => m[1]);
+  assert.deepEqual(mergeRefs, [
+    'A2:A4',
+    'C2:C4',
+    'D2:D4',
+    'E2:E4',
+    'F2:F4',
+    'A5:A8',
+    'C5:C8',
+    'D5:D6',
+    'D7:D8',
+    'E5:E8',
+    'F5:F6',
+    'F7:F8'
+  ]);
+
+  // Roundtrip re-import from merged xlsx preserves every travel row and its stage
+  const parsedMergedTrv = await Importer.parseXlsxAsync(mergedTrvBytes.buffer);
+  const reimportedMergedTrv = EvalXlsx.parseEvalTravelsGrid(parsedMergedTrv.rows, [], mergeTestProjects, {
+    date1904: parsedMergedTrv.date1904
+  });
+  assert.equal(reimportedMergedTrv.summary.importCount, 8);
+  assert.equal(
+    reimportedMergedTrv.toImport.filter((t) => t.name === '示例制造厂' && t.stage === '正式评估').length,
+    2
+  );
+  assert.equal(
+    reimportedMergedTrv.toImport.filter((t) => t.name === '示例制造厂' && t.stage === '预评估').length,
+    2
+  );
+
+  // CSV continuation rows (where Excel clears non-top-left cells of merged columns) preserve stage, level, and plan
+  const csvGridRows = [
+    ['序号', '差旅日期', '项目名称', '评估阶段', '等级', '评估计划', '差旅类别', '差旅金额（元）', '差旅具体内容', '报销状态'],
+    ['1', '2026/12/15', '未建档项目', '正式评估', '三级', '2026/12/13 ~ 2026/12/15', '住宿', '600', '第1晚', '未报'],
+    ['', '2026/12/14', '', '', '', '', '打车', '80', '往返', '未报'],
+    ['', '2026/12/02', '', '预评估', '', '2026/12/01 ~ 2026/12/02', '高铁', '300', '预审往返', '已结'],
+    ['', '2026/12/01', '', '', '', '', '打车', '50', '预审市内', '已结']
+  ];
+  const csvContRes = EvalXlsx.parseEvalTravelsGrid(csvGridRows, [], [], {});
+  assert.equal(csvContRes.summary.importCount, 4);
+  assert.equal(csvContRes.toImport[1].name, '未建档项目');
+  assert.equal(csvContRes.toImport[1].stage, '正式评估');
+  assert.equal(csvContRes.toImport[1].level, '三级');
+  assert.equal(csvContRes.toImport[1].planText, '2026/12/13 ~ 2026/12/15');
+  assert.equal(csvContRes.toImport[2].stage, '预评估');
+  assert.equal(csvContRes.toImport[2].level, '三级');
+  assert.equal(csvContRes.toImport[2].planText, '2026/12/01 ~ 2026/12/02');
+  assert.equal(csvContRes.toImport[3].stage, '预评估');
+  assert.equal(csvContRes.toImport[3].level, '三级');
+  assert.equal(csvContRes.toImport[3].planText, '2026/12/01 ~ 2026/12/02');
+
   // AC-34: 报销状态归一
   const normTrv = EvalXlsx.parseEvalTravelsGrid(
     [
